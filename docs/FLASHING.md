@@ -10,7 +10,14 @@
 | Silabs (`src/zb_flash_gecko.c`) | EFR32 Series 2 (MG21, MG24) | GBL | Gecko bootloader menu, XMODEM-CRC at 115200 |
 | Espressif (`src/zb_flash_esp.c`) | ESP32-H2, ESP32-C6 | merged (`0x0`) or app `.bin` | ROM loader (no stub): SLIP FLASH_BEGIN / DATA / END at 460800, SPI_FLASH_MD5 |
 
-CC26x4 / CC2674 (1 MB) HEX files are recognised and checked, but writing them is refused ("CC26x4 writing not supported yet").
+CC26x4 / CC2674 (1 MB, Cortex-M33) HEX files are written as follows (never a bank/chip erase):
+- right after BSL entry (chip id `120af000` required) the live CCFG sector `0x50000000` (2 KB) is read and CRC-checked;
+  refused before any erase if it is write protected (`0x58030004` bit 0), disables erase (`ERASE_CONF`) or has no ROM bootloader;
+- main flash (`< 0x100000`) is written sector by sector (2 KB) and CRC-verified first;
+- the CCFG is written last as one merged sector: image bytes over the live sector, the device secondary IEEE (`+0x18`) and
+  live bytes beyond the image kept; refused if the image changes `BL_CONFIG` (`+0x28`), `ERASE_CONF` or the protection
+  ranges `0x2C..0x40` / `0x44..0x7C`; CRC read-back, one retry with the BSL still open.
+Any failure before the CCFG step leaves the old CCFG (bootloader on), so the chip can be flashed again.
 
 ## A job
 
