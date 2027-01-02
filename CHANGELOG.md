@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.12.0] - 2027-01-02
+
+- Write CC26x4 (CC2674) firmware through the TI ROM BSL (#12, #13).
+
 ## [0.11.1] - 2027-01-02
 
 - Fix: CC2674P10 is reported as exactly `CC2674P10` (no ` PG2.x` suffix), so firmware repositories keyed by chip
