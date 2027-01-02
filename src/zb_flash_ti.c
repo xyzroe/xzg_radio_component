@@ -3,10 +3,14 @@
 // Write (pass 2): BSL entry on the first data byte, each page erased right before its first write, data sent as
 // DOWNLOAD + SEND_DATA streams; the CCFG page (last page of the chip class) is held back in RAM and only written
 // in end() after the file checks and expect_crc32 passed. Then CRC32 per region and SEQ_RUN.
+// CC26x4 (M33, 1 MB, 2 KB sectors): main flash sector by sector (never bank erase), CCFG = separate sector 0x50000000.
+// The live CCFG is read (+CRC) right after BSL entry, before any erase; end() verifies main by CRC first, then writes
+// one merged CCFG sector (image bytes over the live sector, live secondary IEEE kept) and CRC-checks it.
 // CCFG BL_CONFIG (CC26x2/CC13x2, TI ccfg.h CCFG_O_BL_CONFIG 0x1FD8 = CCFG+0x30): LE bytes
 // [BL_ENABLE 0xC5][BL_PIN][BL_LEVEL][BOOTLOADER_ENABLE 0xC5]. CC26x4 (M33): separate CCFG sector 0x50000000,
 // BL_CONFIG at +0x28. CC2538: CCA word 0x0027FFD4, top byte = bit4 enable, bit3 level, bits2:0 PA pin.
 #include "zb_flash_int.h"
+#include "zb_radio_parse.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -17,6 +21,9 @@ static const char *const fam_name[] = {"", "CC26X2-352K", "CC26X2-704K", "CC2674
 
 #define REG_MAX 16
 #define BLK 248
+#define M33_CCFG 0x50000000u
+#define M33_MAIN 0x100000u
+#define M33_WP 0x58030004u // FLASH write-protect word: bit 0 = CCFG protected
 
 typedef struct {
     // HEX decoder
@@ -25,12 +32,14 @@ typedef struct {
     uint8_t nib, hv, in_rec, eof, m2538, m26, m33;
     uint32_t base, next; // segment base, lowest acceptable next address
     uint8_t blc[W_N][4], blc_m[W_N];
+    uint8_t m33_ec_b[8], m33_ec_m, *m33_ec; // CC26x4 ERASE_CONF words (CCFG+0x2C..0x33) from the file
     // writer
     uint8_t cls, entered, cc2538;
     uint32_t ccfg_pg, pg_sz, erased_to; // erased_to: end of the last erased page
     uint8_t blk[BLK];
     uint32_t baddr, blen, snext; // current stream: block address/length, next stream address
     uint8_t *ccfg;               // held-back CCFG page (lazy)
+    uint8_t *live;               // CC26x4: live CCFG sector read at BSL entry
     uint32_t c_lo, c_hi;
     uint8_t nreg, reg_over, started;
     struct { uint32_t a, n, crc; } reg[REG_MAX];
@@ -68,8 +77,8 @@ static int wait_ack(const zb_radio_io_t *io, int ms) // 1 ACK, 0 NACK, -1 timeou
     return -1;
 }
 
-// cmd + payload (n <= 253) -> ACK; rsp != NULL: read [size][chk][data] (<= 4 bytes kept) and ACK it.
-static int bsl(const zb_radio_io_t *io, uint8_t cmd, const uint8_t *p, size_t n, uint8_t *rsp, int ms)
+// cmd + payload (n <= 253) -> ACK; rsp != NULL: read [size][chk][data] (<= max bytes kept) and ACK it.
+static int bsl_rx(const zb_radio_io_t *io, uint8_t cmd, const uint8_t *p, size_t n, uint8_t *rsp, int max, int ms)
 {
     uint8_t h[3] = {(uint8_t)(n + 3), (uint8_t)(cmd + sum8(p, n)), cmd};
     if (io->write(io->ctx, h, 3) < 0 || (n && io->write(io->ctx, p, n) < 0) || wait_ack(io, ms) != 1)
@@ -82,19 +91,24 @@ static int bsl(const zb_radio_io_t *io, uint8_t cmd, const uint8_t *p, size_t n,
     }
     int chk = zr_rd(io, dl), got = 0;
     uint8_t s = 0;
-    if (size < 3 || size > 16 || chk < 0)
+    if (size < 3 || size > (max > 4 ? max + 2 : 16) || chk < 0)
         return -1;
     for (int i = 0; i < size - 2; i++) {
         int b = zr_rd(io, dl);
         if (b < 0)
             return -1;
         s += (uint8_t)b;
-        if (got < 4)
+        if (got < max)
             rsp[got++] = (uint8_t)b;
     }
     static const uint8_t ack[2] = {0x00, 0xCC};
     io->write(io->ctx, ack, 2);
     return s == (uint8_t)chk ? got : -1;
+}
+
+static int bsl(const zb_radio_io_t *io, uint8_t cmd, const uint8_t *p, size_t n, uint8_t *rsp, int ms)
+{
+    return bsl_rx(io, cmd, p, n, rsp, 4, ms);
 }
 
 static bool bsl_ok(const zb_radio_io_t *io)
@@ -137,6 +151,97 @@ static int bsl_write(zb_flash_t *j, uint32_t a, const uint8_t *d, uint32_t n) //
     return 0;
 }
 
+// ---------------------------------------------------------------- CC26x4 CCFG
+static uint32_t le32(const uint8_t *p) { return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+
+static bool bsl_read(const zb_radio_io_t *io, uint32_t a, uint8_t *out, uint32_t n) // MEMORY_READ, 32-bit words
+{
+    for (uint32_t o = 0; o < n; o += 240) {
+        uint32_t c = n - o < 240 ? n - o : 240;
+        uint8_t p[6];
+        be32(p, a + o);
+        p[4] = 1, p[5] = (uint8_t)(c / 4);
+        if (bsl_rx(io, 0x2A, p, 6, out + o, (int)c, 2000) != (int)c || !bsl_ok(io))
+            return false;
+    }
+    return true;
+}
+
+static bool bsl_crc(const zb_radio_io_t *io, uint32_t a, uint32_t n, uint32_t *crc)
+{
+    uint8_t p[12] = {0}, r[4];
+    be32(p, a);
+    be32(p + 4, n);
+    if (bsl(io, 0x27, p, 12, r, 10000) < 4 || !bsl_ok(io))
+        return false;
+    *crc = (uint32_t)r[0] << 24 | (uint32_t)r[1] << 16 | (uint32_t)r[2] << 8 | r[3];
+    return true;
+}
+
+static bool m33_erase_ok(const uint8_t *e) // e = CCFG+0x2C: bank/chip + CCFG erase still allowed (TI ERASE_CONF)
+{
+    return (le32(e) & 0x101) == 0x101 && (le32(e + 4) & 1) == 1;
+}
+
+// right after BSL entry, before any erase: exact copy of the live CCFG, refuse a protected chip
+static int m33_live(zb_flash_t *j)
+{
+    st_t *s = j->st;
+    const zb_radio_io_t *io = j->cfg.io;
+    uint8_t wp[4];
+    uint32_t crc;
+    if (!(s->live = malloc(s->pg_sz)))
+        return zb_flash_fail(j, "out of memory");
+    if (!bsl_read(io, M33_CCFG, s->live, s->pg_sz) || !bsl_crc(io, M33_CCFG, s->pg_sz, &crc) ||
+        crc != zb_crc32_update(0, s->live, s->pg_sz))
+        return zb_flash_fail(j, "ti: live CCFG read/CRC failed");
+    if (!bsl_read(io, M33_WP, wp, 4))
+        return zb_flash_fail(j, "ti: write-protect read failed");
+    if (wp[0] & 1)
+        return zb_flash_fail(j, "ti: live CCFG is write protected");
+    if (!m33_erase_ok(s->live + 0x2C))
+        return zb_flash_fail(j, "ti: live CCFG disables erase");
+    if (s->live[0x28] != 0xC5 || s->live[0x2B] != 0xC5)
+        return zb_flash_fail(j, "ti: live CCFG has no ROM bootloader");
+    return 0;
+}
+
+// merge the image CCFG over the live sector; refuse changes to protection / bootloader config
+static int m33_merge(zb_flash_t *j)
+{
+    st_t *s = j->st;
+    uint8_t *m = s->live; // becomes the sector to write
+    static const uint8_t blank[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    uint8_t ieee[8];
+    memcpy(ieee, m + 0x18, 8);
+    uint8_t old[0x80];
+    memcpy(old, m, sizeof(old));
+    memcpy(m + s->c_lo, s->ccfg + s->c_lo, s->c_hi - s->c_lo);
+    if (memcmp(ieee, blank, 8))
+        memcpy(m + 0x18, ieee, 8); // keep the device's secondary IEEE
+    if (!m33_erase_ok(m + 0x2C))
+        return zb_flash_fail(j, "ti: image CCFG disables erase");
+    if (memcmp(old + 0x2C, m + 0x2C, 0x40 - 0x2C) || memcmp(old + 0x44, m + 0x44, 0x7C - 0x44))
+        return zb_flash_fail(j, "ti: image changes CCFG protection");
+    if (memcmp(old + 0x28, m + 0x28, 4))
+        return zb_flash_fail(j, "ti: image changes the bootloader config");
+    return 0;
+}
+
+static int m33_ccfg(zb_flash_t *j) // main already CRC-verified: one sector erase + write + CRC (one retry)
+{
+    st_t *s = j->st;
+    uint32_t want = zb_crc32_update(0, s->live, s->pg_sz), got = 0;
+    for (int t = 0; t < 2; t++) {
+        if (bsl_erase(j, M33_CCFG) < 0 || bsl_write(j, M33_CCFG, s->live, s->pg_sz) < 0)
+            continue;
+        zb_flash_set_phase(j, ZB_FLASH_VERIFY);
+        if (bsl_crc(j->cfg.io, M33_CCFG, s->pg_sz, &got) && got == want)
+            return 0;
+    }
+    return zb_flash_fail(j, "ti: CCFG write/verify failed (chip stays in BSL, do not power off)");
+}
+
 // ---------------------------------------------------------------- write streams
 static int enter(zb_flash_t *j)
 {
@@ -152,8 +257,11 @@ static int enter(zb_flash_t *j)
     if (wait_ack(io, 2500) != 1 || bsl(io, 0x28, NULL, 0, id, 2000) < 4 || !bsl_ok(io))
         return zb_flash_fail(j, "ti: no BSL answer");
     uint32_t cid = (uint32_t)id[2] << 8 | id[3];
-    if ((cid == 0xB964 || cid == 0xB965) != s->cc2538)
-        return zb_flash_fail(j, "ti: BSL chip id %04X does not match %s", (unsigned)cid, j->cfg.chip);
+    if ((cid == 0xB964 || cid == 0xB965) != s->cc2538 || (ti_family(id) == TI_FAM_CC26X4) != (s->cls == C_1M))
+        return zb_flash_fail(j, "ti: BSL chip id %02X%02X%04X does not match %s", id[0], id[1], (unsigned)cid,
+                             j->cfg.chip);
+    if (s->cls == C_1M && m33_live(j) < 0)
+        return -1;
     s->entered = 1;
     zb_flash_set_phase(j, ZB_FLASH_WRITE);
     return 0;
@@ -199,6 +307,8 @@ static int put(zb_flash_t *j, uint32_t a, const uint8_t *d, uint32_t n) // one d
     if (!s->entered && enter(j) < 0)
         return -1;
     uint32_t cend = s->ccfg_pg + s->pg_sz;
+    if (s->cls == C_1M && a < M33_CCFG && a + n > M33_MAIN)
+        return zb_flash_fail(j, "ti: data 0x%05X beyond %s flash", (unsigned)(a + n), j->cfg.chip);
     if (a + n > cend)
         return zb_flash_fail(j, "ti: data 0x%05X beyond %s flash", (unsigned)(a + n), j->cfg.chip);
     for (; n; a++, d++, n--) {
@@ -278,6 +388,12 @@ static int record(zb_flash_t *j)
                     s->blc[w][k] = r[4 + blc_addr[w] + k - a];
                     s->blc_m[w] |= 1 << k;
                 }
+        for (int k = 0; k < 8; k++)
+            if (M33_CCFG + 0x2C + k >= a && M33_CCFG + 0x2C + k < e) {
+                s->m33_ec_b[k] = r[4 + M33_CCFG + 0x2C + k - a];
+                if ((s->m33_ec_m |= 1 << k) == 0xFF)
+                    s->m33_ec = s->m33_ec_b;
+            }
         return j->cfg.dry_run ? 0 : put(j, a, r + 4, n);
     }
     case 1: s->eof = 1; return 0;
@@ -331,6 +447,8 @@ static int check(zb_flash_t *j) // final file checks: 0 ok, -1 refused (chk->err
         return zb_flash_fail(j, "BL pin %u, expected %d", b[1], want_pin);
     if (c->bl_level != want_lvl)
         snprintf(c->warn, sizeof(c->warn), "BL level %d (expected %d)", c->bl_level, want_lvl);
+    if (f == C_1M && s->blc_m[W_M33] == 0xF && s->m33_ec && !m33_erase_ok(s->m33_ec))
+        return zb_flash_fail(j, "file CCFG disables erase");
     int cc = chip_class(j->cfg.chip);
     if (!cc) {
         if (!c->warn[0])
@@ -350,11 +468,10 @@ static int begin(zb_flash_t *j)
     s->cls = (uint8_t)chip_class(j->cfg.chip);
     if (!s->cls)
         return zb_flash_fail(j, "ti: chip unknown, identify it first");
-    if (s->cls == C_1M)
-        return zb_flash_fail(j, "ti: CC26x4 writing not supported yet");
     s->cc2538 = s->cls == C_2538;
-    s->pg_sz = s->cc2538 ? 0x800 : 0x2000;
-    s->ccfg_pg = (s->cc2538 ? 0x280000 : s->cls == C_704 ? 0xB0000 : 0x58000) - s->pg_sz;
+    s->pg_sz = s->cc2538 || s->cls == C_1M ? 0x800 : 0x2000;
+    s->ccfg_pg = s->cls == C_1M ? M33_CCFG
+                                : (s->cc2538 ? 0x280000 : s->cls == C_704 ? 0xB0000 : 0x58000) - s->pg_sz;
     s->erased_to = 0;
     return 0;
 }
@@ -438,7 +555,7 @@ static int end(zb_flash_t *j, bool abort)
     }
     uint32_t lo = s->c_lo & ~3u, hi = (s->c_hi + 3) & ~3u;
     // the bytes that really land in the chip's BL_CONFIG (a forced size class puts app data there): must keep the ROM BSL
-    const uint8_t *bc = s->ccfg + (s->cc2538 ? 0x7D4 : s->pg_sz - 0x28);
+    const uint8_t *bc = s->ccfg + (s->cc2538 ? 0x7D4 : s->cls == C_1M ? 0x28 : s->pg_sz - 0x28);
     int want_pin = j->cfg.bl_pin < 0 ? 15 : j->cfg.bl_pin;
     if (s->cc2538 ? !(bc[3] & 0x10) : (bc[0] != 0xC5 || bc[3] != 0xC5 || bc[1] != want_pin)) {
         zb_flash_fail(j, "ti: CCFG of %s would disable the bootloader", j->cfg.chip);
@@ -448,11 +565,17 @@ static int end(zb_flash_t *j, bool abort)
         zb_flash_fail(j, "ti: CCFG page order");
         goto out;
     }
+    if (s->cls == C_1M) { // verify main first; the old CCFG (BSL on) stays until main is proven
+        if (!s->live || m33_merge(j) < 0 || verify(j) < 0 || m33_ccfg(j) < 0)
+            goto out;
+        goto run;
+    }
     if (bsl_erase(j, s->ccfg_pg) < 0 || bsl_write(j, s->ccfg_pg + lo, s->ccfg + lo, hi - lo) < 0)
         goto out;
     reg_add(s, s->ccfg_pg + lo, s->ccfg + lo, hi - lo);
     if (verify(j) < 0)
         goto out;
+run:
     if (!zb_radio_seq_run(j->cfg.io, ZB_RADIO_ZSTACK, ZB_RADIO_SEQ_RUN)) {
         static const uint8_t rst[3] = {3, 0x25, 0x25}; // BSL COMMAND_RESET
         j->cfg.io->write(j->cfg.io->ctx, rst, 3);
@@ -461,7 +584,8 @@ static int end(zb_flash_t *j, bool abort)
     r = 0;
 out:
     free(s->ccfg);
-    s->ccfg = NULL;
+    free(s->live);
+    s->ccfg = s->live = NULL;
     return r;
 }
 
